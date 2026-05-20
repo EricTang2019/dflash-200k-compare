@@ -153,3 +153,72 @@ exact eval command and sampling settings
 Serving eval must use the same prompt set and sampling settings for both arms.
 Do not compare thinking-enabled output to non-thinking output.
 
+## WandB + Per-Epoch Serving Eval
+
+For a one-command run that logs serving metrics after every epoch, use:
+
+```bash
+sbatch scripts/slurm/dflash_200k_epoch_wandb_eval.sbatch
+```
+
+Edit the top of the script first:
+
+```bash
+REPO=/path/to/speculators_dflash_200k_compare
+VENV=/path/to/vllm-dflash-venv
+DATA=/path/to/dflash_data_qwen3_8b_rollout_ultrachat_200k_3072_len8192
+HS=/path/to/hidden_states_qwen3_8b_rollout_ultrachat_200k_3072
+OUT_ROOT=/path/to/output_dir
+WANDB_PROJECT=dflash-200k-compare
+```
+
+The runner trains each arm epoch-by-epoch. After each epoch, it serves the saved
+checkpoint and runs `scripts/evaluate_serving_acceptance.py`. The evaluator logs
+these metrics to WandB:
+
+```text
+serving/accepted_len
+serving/accept_pos_1
+serving/accept_pos_2
+...
+serving/conditional_accept_pos_1
+serving/completion_tok_s
+serving/latency_mean_s
+```
+
+By default the script compares:
+
+```text
+ce:
+  --start-weight-type none
+
+prevstart:
+  --start-weight-type mixed_clipped_prev_token_reject
+  --start-weight-alpha 0.25
+  --start-weight-clip-min 0.5
+  --start-weight-clip-max 1.5
+```
+
+The serving eval uses non-thinking Qwen3 chat templating:
+
+```text
+temperature=0.6
+top_p=0.95
+max_tokens=512
+num_prompts=80
+```
+
+To use your own fixed prompt file, set:
+
+```bash
+EVAL_PROMPTS_JSONL=/path/to/prompts.jsonl
+```
+
+Because the runner restarts `scripts/train.py` once per epoch, both arms are
+still compared fairly, but the LR scheduler is re-created on each invocation. If
+you know the exact total optimizer-step budget for the full 5-epoch run, set it
+explicitly so every epoch chunk uses the same total schedule:
+
+```bash
+SCHEDULER_TOTAL_STEPS=<steps_per_epoch_times_5>
+```
