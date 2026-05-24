@@ -234,8 +234,34 @@ def main(args: argparse.Namespace):
     # Setup logging
     setup_root_logger()
     setup_metric_logger(
-        loggers=args.logger, run_name=args.run_name, output_dir=args.log_dir
+        loggers=args.logger,
+        run_name=args.run_name,
+        output_dir=args.log_dir,
+        wandb_project=args.wandb_project,
+        wandb_entity=args.wandb_entity,
+        wandb_group=args.wandb_group,
+        wandb_tags=args.wandb_tags,
+        wandb_mode=args.wandb_mode,
+        wandb_config=vars(args),
     )
+
+    if args.fkl_aux_temperature <= 0.0:
+        raise ValueError("--fkl-aux-temperature must be positive")
+    if (
+        args.fkl_aux_temperature_final is not None
+        and args.fkl_aux_temperature_final <= 0.0
+    ):
+        raise ValueError("--fkl-aux-temperature-final must be positive")
+    if (
+        args.fkl_aux_temperature_schedule != "constant"
+        and args.fkl_aux_temperature_final is None
+    ):
+        raise ValueError(
+            "--fkl-aux-temperature-final is required when "
+            "--fkl-aux-temperature-schedule is not constant"
+        )
+    if not 0.0 <= args.fkl_aux_temperature_delay_fraction < 1.0:
+        raise ValueError("--fkl-aux-temperature-delay-fraction must be in [0, 1)")
 
     # Setup distributed training
     local_rank, world_size, rank, is_distributed = maybe_setup_distributed()
@@ -280,6 +306,11 @@ def main(args: argparse.Namespace):
         for training_attr in (
             "loss_type",
             "position_weight_gamma",
+            "fkl_aux_weight",
+            "fkl_aux_temperature",
+            "fkl_aux_top_k",
+            "fkl_aux_top_p",
+            "fkl_aux_match_draft_temperature",
             "start_weight_type",
             "start_weight_alpha",
             "start_weight_clip_min",
@@ -389,6 +420,11 @@ def main(args: argparse.Namespace):
         log_freq=args.log_freq,
         max_train_steps=args.max_train_steps,
         max_val_batches=args.max_val_batches,
+        fkl_aux_temperature_initial=args.fkl_aux_temperature,
+        fkl_aux_temperature_final=args.fkl_aux_temperature_final,
+        fkl_aux_temperature_schedule=args.fkl_aux_temperature_schedule,
+        fkl_aux_temperature_anneal_steps=args.fkl_aux_temperature_anneal_steps,
+        fkl_aux_temperature_delay_fraction=args.fkl_aux_temperature_delay_fraction,
     )
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
 
@@ -555,6 +591,41 @@ def parse_args():
     )
     parser.add_argument("--log-dir", type=str, default="./logs")
     parser.add_argument("--run-name", type=str, default=None)
+    parser.add_argument(
+        "--wandb-project",
+        type=str,
+        default=None,
+        help=(
+            "Weights & Biases project name. Only used when --logger includes "
+            "'wandb'. If omitted, wandb uses WANDB_PROJECT or its default."
+        ),
+    )
+    parser.add_argument(
+        "--wandb-entity",
+        type=str,
+        default=None,
+        help="Weights & Biases entity/team. Only used when --logger includes 'wandb'.",
+    )
+    parser.add_argument(
+        "--wandb-group",
+        type=str,
+        default=None,
+        help="Weights & Biases group for related runs.",
+    )
+    parser.add_argument(
+        "--wandb-tags",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Optional Weights & Biases tags, e.g. --wandb-tags 200k fkl qwen3.",
+    )
+    parser.add_argument(
+        "--wandb-mode",
+        type=str,
+        choices=["online", "offline", "disabled"],
+        default=None,
+        help="Optional Weights & Biases mode. Use offline to sync later.",
+    )
     parser.add_argument("--num-layers", type=int, default=1)
     parser.add_argument(
         "--draft-arch",
@@ -666,10 +737,28 @@ def parse_args():
         "--loss-type",
         type=str,
         default="ce",
-        choices=["ce", "forward_kl", "tvd"],
+        choices=[
+            "ce",
+            "ce_processed_forward_kl",
+            "ce_processed_overlap",
+            "forward_kl",
+            "processed_forward_kl",
+            "teacher_greedy_ce",
+            "topk_forward_kl",
+            "tvd",
+        ],
         help=(
             "Training loss for DFlash. 'ce' uses hard token labels; "
+            "'ce_processed_forward_kl' adds a processed-teacher KL auxiliary "
+            "to hard token CE; "
+            "'ce_processed_overlap' adds a processed teacher/draft overlap "
+            "auxiliary to hard token CE; "
             "'forward_kl' matches verifier soft probabilities on the draft vocab; "
+            "'processed_forward_kl' matches a temperature/top-k/top-p processed "
+            "teacher distribution; "
+            "'teacher_greedy_ce' uses verifier argmax tokens as hard labels; "
+            "'topk_forward_kl' matches only the verifier top-k conditional "
+            "distribution; "
             "'tvd' minimizes exact total variation distance to verifier "
             "probabilities on the draft vocab."
         ),
@@ -681,6 +770,90 @@ def parse_args():
         help=(
             "Gamma for DFlash in-block exponential position loss decay. "
             "Use <= 0 to disable decay and weight all speculative positions equally."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Auxiliary weight for --loss-type forward_kl. Adds a sharpened or "
+            "teacher-top-k forward KL term; 0 disables it."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-temperature",
+        type=float,
+        default=1.0,
+        help=(
+            "Teacher temperature for forward-KL style losses. Values below 1 "
+            "emphasize high-probability teacher tokens."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-temperature-final",
+        type=float,
+        default=None,
+        help=(
+            "Final teacher temperature for FKL temperature annealing. "
+            "Leave unset to keep a constant --fkl-aux-temperature."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-temperature-schedule",
+        type=str,
+        default="constant",
+        choices=["constant", "linear", "cosine", "delayed_linear"],
+        help=(
+            "Schedule for FKL teacher temperature annealing. 'linear' anneals "
+            "from --fkl-aux-temperature to --fkl-aux-temperature-final; "
+            "'cosine' uses cosine interpolation; 'delayed_linear' keeps the "
+            "initial temperature for a delay, then linearly anneals."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-temperature-anneal-steps",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Number of optimizer steps over which to anneal FKL teacher "
+            "temperature. Defaults to --max-train-steps when unset."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-temperature-delay-fraction",
+        type=float,
+        default=0.2,
+        help=(
+            "Fraction of anneal steps to hold the initial FKL temperature for "
+            "--fkl-aux-temperature-schedule delayed_linear."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-top-k",
+        type=int,
+        default=0,
+        help=(
+            "If >0, compute the auxiliary forward KL on the teacher top-k "
+            "conditional distribution. If 0, use the full vocabulary."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-top-p",
+        type=float,
+        default=1.0,
+        help=(
+            "Top-p threshold for --loss-type processed_forward_kl. Values below "
+            "1 keep the smallest teacher top-k prefix whose mass reaches top-p."
+        ),
+    )
+    parser.add_argument(
+        "--fkl-aux-match-draft-temperature",
+        action="store_true",
+        help=(
+            "For processed forward-KL losses, compute auxiliary draft log-probs "
+            "from draft logits divided by --fkl-aux-temperature. The hard CE "
+            "term remains unchanged."
         ),
     )
     parser.add_argument(
@@ -698,6 +871,9 @@ def parse_args():
             "prev_token_reject_reuse",
             "mixed_prev_token_reject_reuse",
             "mixed_clipped_prev_token_reject_reuse",
+            "dp_start",
+            "mixed_dp_start",
+            "mixed_clipped_dp_start",
         ],
         help=(
             "Optional DFlash per-start loss weighting. 'draft_reject' weights each "
@@ -708,7 +884,8 @@ def parse_args():
             "mixing. 'prev_token_reject' uses helper anchor t-1 to weight anchor "
             "t by 1 - q_draft(y_t), with mixed/clipped variants. The '*_reuse' "
             "variants use no extra helper anchors and reuse already-sampled "
-            "main-anchor logits where possible."
+            "main-anchor logits where possible. 'dp_start' selects all generated "
+            "anchors and computes exact-match DP block-start visitation weights."
         ),
     )
     parser.add_argument(

@@ -1,6 +1,10 @@
 # 200k / 5-Epoch From-Scratch Comparison
 
-This codebase contains both methods. The experiment is:
+This codebase contains both the 200k CE-vs-prevstart comparison and the 50k
+multi-epoch FKL scale-up scripts. Edit cluster paths/account settings at the top
+of the Slurm scripts before running.
+
+The 200k experiment is:
 
 ```text
 pure CE from scratch
@@ -10,6 +14,44 @@ previous-token start-weighted CE from scratch
 
 Use the same data, model, Slurm resources, vLLM settings, random seed if
 available, and eval settings for both arms.
+
+## 50k Multi-Epoch FKL Scale-Up
+
+To reproduce the current 50k scale-up comparison, use:
+
+```bash
+DATA=/path/to/dflash_data_qwen3_8b_rollout_ultrachat_50k_3072_len8192 \
+OUT_ROOT=/path/to/output_dir \
+VENV=/path/to/vllm-dflash-venv \
+sbatch scripts/slurm/dflash_50k_multiepoch_wandb.sbatch
+```
+
+This runs a three-arm Slurm array:
+
+```text
+0. CE baseline
+1. pure full-vocabulary forward KL, teacher temperature 1.0 -> 0.5
+2. CE + processed forward KL, aux_weight=0.25, top_k=20, top_p=0.95,
+   teacher temperature 1.0 -> 0.5
+```
+
+The important baseline-compatible settings are:
+
+```text
+total_seq_len = 8192
+max_anchors = 3072
+anchor selection = uniform random sampled assistant/generated-token anchors
+start_weight_type = none
+no all-anchor DP selection
+no DP start weighting
+```
+
+Do not change this scale-up back to the older `total_seq_len=3072` short-screen
+setup. The data path name may contain `3072` because rollout generation used
+`max_tokens=3072`; training should still pack into 8192-token sequences.
+
+Before running, edit or override the Slurm account/partition/QOS at the top of
+`scripts/slurm/dflash_50k_multiepoch_wandb.sbatch` for your cluster.
 
 ## Data
 
@@ -158,13 +200,15 @@ Do not compare thinking-enabled output to non-thinking output.
 For a one-command run that logs serving metrics after every epoch, use:
 
 ```bash
+DATA=/path/to/dflash_data_qwen3_8b_rollout_ultrachat_200k_3072_len8192 \
+OUT_ROOT=/path/to/output_dir \
+VENV=/path/to/vllm-dflash-venv \
 sbatch scripts/slurm/dflash_200k_epoch_wandb_eval.sbatch
 ```
 
 Edit the top of the script first:
 
 ```bash
-REPO=/path/to/speculators_dflash_200k_compare
 VENV=/path/to/vllm-dflash-venv
 DATA=/path/to/dflash_data_qwen3_8b_rollout_ultrachat_200k_3072_len8192
 HS=/path/to/hidden_states_qwen3_8b_rollout_ultrachat_200k_3072

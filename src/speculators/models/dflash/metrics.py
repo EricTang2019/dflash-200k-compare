@@ -5,7 +5,12 @@ from typing import Any
 import torch
 
 LOSS_TYPE_CE = "ce"
+LOSS_TYPE_CE_PROCESSED_FORWARD_KL = "ce_processed_forward_kl"
+LOSS_TYPE_CE_PROCESSED_OVERLAP = "ce_processed_overlap"
 LOSS_TYPE_FORWARD_KL = "forward_kl"
+LOSS_TYPE_PROCESSED_FORWARD_KL = "processed_forward_kl"
+LOSS_TYPE_TEACHER_GREEDY_CE = "teacher_greedy_ce"
+LOSS_TYPE_TOPK_FORWARD_KL = "topk_forward_kl"
 LOSS_TYPE_TVD = "tvd"
 START_WEIGHT_NONE = "none"
 START_WEIGHT_DRAFT_REJECT = "draft_reject"
@@ -19,6 +24,9 @@ START_WEIGHT_MIXED_PREV_TOKEN_REJECT_REUSE = "mixed_prev_token_reject_reuse"
 START_WEIGHT_MIXED_CLIPPED_PREV_TOKEN_REJECT_REUSE = (
     "mixed_clipped_prev_token_reject_reuse"
 )
+START_WEIGHT_DP_START = "dp_start"
+START_WEIGHT_MIXED_DP_START = "mixed_dp_start"
+START_WEIGHT_MIXED_CLIPPED_DP_START = "mixed_clipped_dp_start"
 
 PREV_TOKEN_START_WEIGHT_TYPES = (
     START_WEIGHT_PREV_TOKEN_REJECT,
@@ -39,6 +47,12 @@ REUSE_PREV_TOKEN_START_WEIGHT_TYPES = (
     START_WEIGHT_PREV_TOKEN_REJECT_REUSE,
     START_WEIGHT_MIXED_PREV_TOKEN_REJECT_REUSE,
     START_WEIGHT_MIXED_CLIPPED_PREV_TOKEN_REJECT_REUSE,
+)
+
+DP_START_WEIGHT_TYPES = (
+    START_WEIGHT_DP_START,
+    START_WEIGHT_MIXED_DP_START,
+    START_WEIGHT_MIXED_CLIPPED_DP_START,
 )
 
 
@@ -210,6 +224,161 @@ def mix_with_clipped_unit_start_weights(
     return mixed.masked_fill(~start_valid, 0.0)
 
 
+@torch._dynamo.disable
+@torch.no_grad()
+def compute_dp_start_weights(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int,
+    anchor_positions: torch.Tensor,
+    anchor_valid: torch.Tensor,
+    initial_start_valid: torch.Tensor,
+    total_valid_starts: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute block-start visitation probabilities by exact-match DP.
+
+    The DP follows the fixed rollout path. If a block starts at anchor position
+    s and accepts k draft tokens, the verifier contributes one target token and
+    the next block starts at s + k + 1. For each sampled anchor s, q_{s,i} is the
+    draft probability assigned to rollout token y_{s+i}. The recurrence is:
+
+        p_start[next] += p_start[s] * P(accept exactly k | s)
+
+    This is strict when all valid generated starts in the packed sequence are
+    included in anchor_positions. If max_anchors subsamples starts, the returned
+    weights are the same DP restricted to the sampled anchor graph; the coverage
+    metric reports that approximation.
+    """
+    if logits.shape[:2] != target_ids.shape:
+        raise ValueError(
+            f"logits and target_ids disagree: {logits.shape[:2]} vs "
+            f"{target_ids.shape}"
+        )
+    if logits.shape[1] % block_size != 0:
+        raise ValueError(
+            f"Sequence dimension {logits.shape[1]} must be divisible by "
+            f"block_size={block_size}"
+        )
+
+    batch_size, total_positions, _ = logits.shape
+    num_anchors = total_positions // block_size
+    gamma = block_size - 1
+    device = logits.device
+
+    block_logits = logits.view(batch_size, num_anchors, block_size, -1)
+    block_targets = target_ids.view(batch_size, num_anchors, block_size)
+    block_mask = loss_mask.view(batch_size, num_anchors, block_size).to(torch.bool)
+
+    token_logits = block_logits[:, :, 1:, :].float()
+    token_targets = block_targets[:, :, 1:]
+    token_valid = block_mask[:, :, 1:] & (token_targets >= 0)
+    gather_ids = token_targets.clamp_min(0).unsqueeze(-1)
+
+    target_logits = torch.gather(token_logits, dim=-1, index=gather_ids).squeeze(-1)
+    log_denoms = torch.logsumexp(token_logits, dim=-1)
+    target_probs = torch.exp(target_logits - log_denoms)
+    target_probs = torch.where(token_valid, target_probs, torch.zeros_like(target_probs))
+
+    # The DP graph is tiny ([num_anchors, block_size - 1]) but sequential.
+    # Running it on CPU avoids thousands of tiny serialized GPU kernels in the
+    # training hot path while keeping the expensive vocab logsumexp on GPU.
+    target_probs = target_probs.detach().cpu()
+    anchor_positions = anchor_positions.detach().cpu()
+    anchor_valid = anchor_valid.detach().cpu()
+    initial_start_valid = initial_start_valid.detach().cpu()
+    if total_valid_starts is not None:
+        total_valid_starts = total_valid_starts.detach().cpu()
+    cpu_device = target_probs.device
+
+    survival = torch.cumprod(target_probs, dim=-1)
+    survival_before = torch.cat(
+        [
+            torch.ones(
+                batch_size,
+                num_anchors,
+                1,
+                device=cpu_device,
+                dtype=target_probs.dtype,
+            ),
+            survival[:, :, :-1],
+        ],
+        dim=-1,
+    )
+    exact_reject = survival_before * (1.0 - target_probs)
+    exact_accept_all = survival[:, :, -1:].clone()
+    transition_probs = torch.cat([exact_reject, exact_accept_all], dim=-1)
+
+    sort_order = torch.argsort(anchor_positions)
+    sorted_positions = anchor_positions[sort_order]
+    transition_probs = transition_probs[:, sort_order, :]
+    sorted_start_valid = anchor_valid[sort_order].view(1, num_anchors)
+    sorted_start_valid = sorted_start_valid.expand(batch_size, -1)
+    sorted_initial = initial_start_valid[sort_order].view(1, num_anchors)
+    sorted_initial = sorted_initial.expand(batch_size, -1) & sorted_start_valid
+
+    start_probs = sorted_initial.to(transition_probs.dtype)
+    offsets = torch.arange(
+        1,
+        gamma + 2,
+        device=cpu_device,
+        dtype=sorted_positions.dtype,
+    )
+
+    valid_anchor_count = int(sorted_start_valid.any(dim=0).sum().item())
+    for idx in range(valid_anchor_count):
+        active_prob = start_probs[:, idx] * sorted_start_valid[:, idx].to(
+            transition_probs.dtype
+        )
+        next_positions = sorted_positions[idx] + offsets
+        next_locs = torch.searchsorted(sorted_positions, next_positions)
+        next_locs = next_locs.clamp_max(num_anchors - 1)
+        matched = sorted_positions[next_locs] == next_positions
+        contrib = active_prob.unsqueeze(-1) * transition_probs[:, idx, :]
+        contrib = contrib * matched.view(1, -1).to(contrib.dtype)
+        start_probs.scatter_add_(
+            dim=1,
+            index=next_locs.view(1, -1).expand(batch_size, -1),
+            src=contrib,
+        )
+
+    start_probs = start_probs.masked_fill(~sorted_start_valid, 0.0)
+    unsorted_start_probs = torch.empty_like(start_probs)
+    unsorted_start_probs[:, sort_order] = start_probs
+
+    valid = anchor_valid.view(1, num_anchors).expand(batch_size, -1)
+    valid_float = valid.to(unsorted_start_probs.dtype)
+    denom = valid_float.sum() + 1e-5
+    has_valid = valid.any()
+    stat_values = unsorted_start_probs.masked_fill(~valid, 0.0)
+    stat_min_values = unsorted_start_probs.masked_fill(~valid, float("inf"))
+    stat_max_values = unsorted_start_probs.masked_fill(~valid, float("-inf"))
+
+    selected_valid = valid_float.sum()
+    if total_valid_starts is None:
+        coverage = unsorted_start_probs.new_ones(())
+    else:
+        coverage = selected_valid / total_valid_starts.to(
+            device=device, dtype=selected_valid.dtype
+        ).clamp_min(1.0)
+
+    stats = {
+        "dp_start_weight_mean": (stat_values.sum() / denom).to(device),
+        "dp_start_weight_min": torch.where(
+            has_valid,
+            stat_min_values.min(),
+            unsorted_start_probs.new_zeros(()),
+        ).to(device),
+        "dp_start_weight_max": torch.where(
+            has_valid,
+            stat_max_values.max(),
+            unsorted_start_probs.new_zeros(()),
+        ).to(device),
+        "dp_start_anchor_coverage": coverage.to(device),
+    }
+    return unsorted_start_probs.to(device), stats
+
+
 @torch.no_grad()
 def compute_accuracy(
     logits: torch.Tensor,  # shape: [1, num_anchors * block_size, vocab_size]
@@ -354,21 +523,77 @@ def soft_forward_kl_loss_function(
     block_size: int = 8,
     gamma: float = 4.0,
     start_weights: torch.Tensor | None = None,
+    aux_weight: float = 0.0,
+    aux_temperature: float = 1.0,
+    aux_top_k: int = 0,
 ) -> torch.Tensor:
     """Compute soft forward-KL training loss for DFlash.
 
     This uses the cross-entropy term of KL(target || draft), matching the
     training objective used by SpecForge forward_kl:
-        -sum softmax(target_logits) * log_softmax(draft_logits)
+        -sum softmax(target_logits / temperature) * log_softmax(draft_logits)
     The target entropy is constant with respect to draft weights, so skipping it
     keeps the objective fast without changing gradients.
     """
     B, T, _ = logits.shape  # noqa: N806
 
-    log_probs = torch.nn.functional.log_softmax(logits.float(), dim=-1)
+    draft_logits = logits.float()
+    teacher_logits = target_logits.float()
+    if aux_temperature <= 0.0:
+        raise ValueError("aux_temperature must be positive")
+    log_probs = torch.nn.functional.log_softmax(draft_logits, dim=-1)
     with torch.no_grad():
-        target_probs = torch.nn.functional.softmax(target_logits.float(), dim=-1)
+        target_probs = torch.nn.functional.softmax(
+            teacher_logits / aux_temperature,
+            dim=-1,
+        )
     elementwise_loss = -(target_probs * log_probs).sum(dim=-1)
+
+    if aux_weight > 0.0:
+        if aux_top_k > 0:
+            vocab_size = draft_logits.shape[-1]
+            top_k = min(aux_top_k, vocab_size)
+            with torch.no_grad():
+                _teacher_top_values, teacher_top_indices = torch.topk(
+                    teacher_logits,
+                    k=top_k,
+                    dim=-1,
+                )
+                teacher_top_logits = torch.gather(
+                    teacher_logits,
+                    dim=-1,
+                    index=teacher_top_indices,
+                )
+                teacher_top_probs = torch.nn.functional.softmax(
+                    teacher_top_logits / aux_temperature,
+                    dim=-1,
+                )
+            draft_top_logits = torch.gather(
+                draft_logits,
+                dim=-1,
+                index=teacher_top_indices,
+            )
+            draft_top_log_probs = torch.nn.functional.log_softmax(
+                draft_top_logits / aux_temperature,
+                dim=-1,
+            )
+            aux_elementwise_loss = -(
+                teacher_top_probs * draft_top_log_probs
+            ).sum(dim=-1)
+        else:
+            aux_log_probs = torch.nn.functional.log_softmax(
+                draft_logits / aux_temperature,
+                dim=-1,
+            )
+            with torch.no_grad():
+                aux_target_probs = torch.nn.functional.softmax(
+                    teacher_logits / aux_temperature,
+                    dim=-1,
+                )
+            aux_elementwise_loss = -(
+                aux_target_probs * aux_log_probs
+            ).sum(dim=-1)
+        elementwise_loss = elementwise_loss + aux_weight * aux_elementwise_loss
 
     w, m = _position_weights(
         loss_mask,
@@ -378,6 +603,375 @@ def soft_forward_kl_loss_function(
         start_weights=start_weights,
     )
     weighted_loss = elementwise_loss * w * m
+
+    denom = (m * w).sum(dim=1) + 1e-5
+    return (weighted_loss.sum(dim=1) / denom).mean()
+
+
+def teacher_greedy_ce_loss_function(
+    logits: torch.Tensor,
+    target_logits: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int = 8,
+    gamma: float = 4.0,
+    start_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute CE against the verifier greedy token at each position."""
+    with torch.no_grad():
+        teacher_targets = torch.argmax(target_logits, dim=-1)
+    return loss_function(
+        logits,
+        teacher_targets,
+        loss_mask,
+        block_size,
+        gamma=gamma,
+        start_weights=start_weights,
+    )
+
+
+def topk_forward_kl_loss_function(
+    logits: torch.Tensor,
+    target_logits: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int = 8,
+    gamma: float = 4.0,
+    start_weights: torch.Tensor | None = None,
+    temperature: float = 1.0,
+    top_k: int = 5,
+) -> torch.Tensor:
+    """Compute forward KL only on the verifier top-k conditional distribution."""
+    if temperature <= 0.0:
+        raise ValueError("temperature must be positive")
+    if top_k <= 0:
+        raise ValueError("top_k must be positive for topk_forward_kl")
+
+    draft_logits = logits.float()
+    teacher_logits = target_logits.float()
+    vocab_size = draft_logits.shape[-1]
+    top_k = min(int(top_k), vocab_size)
+
+    with torch.no_grad():
+        _teacher_top_values, teacher_top_indices = torch.topk(
+            teacher_logits,
+            k=top_k,
+            dim=-1,
+        )
+        teacher_top_logits = torch.gather(
+            teacher_logits,
+            dim=-1,
+            index=teacher_top_indices,
+        )
+        teacher_top_probs = torch.nn.functional.softmax(
+            teacher_top_logits / temperature,
+            dim=-1,
+        )
+
+    draft_top_logits = torch.gather(
+        draft_logits,
+        dim=-1,
+        index=teacher_top_indices,
+    )
+    draft_top_log_probs = torch.nn.functional.log_softmax(
+        draft_top_logits / temperature,
+        dim=-1,
+    )
+    elementwise_loss = -(teacher_top_probs * draft_top_log_probs).sum(dim=-1)
+
+    w, m = _position_weights(
+        loss_mask,
+        block_size,
+        gamma,
+        logits.dtype,
+        start_weights=start_weights,
+    )
+    weighted_loss = elementwise_loss * w * m
+
+    denom = (m * w).sum(dim=1) + 1e-5
+    return (weighted_loss.sum(dim=1) / denom).mean()
+
+
+def processed_forward_kl_loss_function(
+    logits: torch.Tensor,
+    target_logits: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int = 8,
+    gamma: float = 4.0,
+    start_weights: torch.Tensor | None = None,
+    temperature: float = 0.6,
+    top_k: int = 20,
+    top_p: float = 0.95,
+    match_draft_temperature: bool = False,
+) -> torch.Tensor:
+    """Match the verifier distribution after rollout sampling truncation."""
+    if temperature <= 0.0:
+        raise ValueError("temperature must be positive")
+    if top_k <= 0:
+        raise ValueError("top_k must be positive for processed_forward_kl")
+    if not 0.0 < top_p <= 1.0:
+        raise ValueError("top_p must be in (0, 1]")
+
+    draft_logits = logits.float()
+    teacher_logits = target_logits.float()
+    vocab_size = draft_logits.shape[-1]
+    top_k = min(int(top_k), vocab_size)
+
+    with torch.no_grad():
+        teacher_top_values, teacher_top_indices = torch.topk(
+            teacher_logits,
+            k=top_k,
+            dim=-1,
+        )
+        teacher_top_probs = torch.nn.functional.softmax(
+            teacher_top_values / temperature,
+            dim=-1,
+        )
+        if top_p < 1.0:
+            sorted_probs, sorted_order = torch.sort(
+                teacher_top_probs,
+                descending=True,
+                dim=-1,
+            )
+            sorted_indices = torch.gather(
+                teacher_top_indices,
+                dim=-1,
+                index=sorted_order,
+            )
+            cumulative_before = torch.cumsum(sorted_probs, dim=-1) - sorted_probs
+            keep = cumulative_before < top_p
+            keep[..., 0] = True
+            teacher_processed_probs = sorted_probs.masked_fill(~keep, 0.0)
+            teacher_processed_probs = teacher_processed_probs / (
+                teacher_processed_probs.sum(dim=-1, keepdim=True) + 1e-8
+            )
+            teacher_processed_indices = sorted_indices
+        else:
+            teacher_processed_probs = teacher_top_probs
+            teacher_processed_indices = teacher_top_indices
+
+    draft_logit_scale = temperature if match_draft_temperature else 1.0
+    draft_log_probs = torch.nn.functional.log_softmax(
+        draft_logits / draft_logit_scale,
+        dim=-1,
+    )
+    draft_processed_log_probs = torch.gather(
+        draft_log_probs,
+        dim=-1,
+        index=teacher_processed_indices,
+    )
+    elementwise_loss = -(
+        teacher_processed_probs * draft_processed_log_probs
+    ).sum(dim=-1)
+
+    w, m = _position_weights(
+        loss_mask,
+        block_size,
+        gamma,
+        logits.dtype,
+        start_weights=start_weights,
+    )
+    weighted_loss = elementwise_loss * w * m
+
+    denom = (m * w).sum(dim=1) + 1e-5
+    return (weighted_loss.sum(dim=1) / denom).mean()
+
+
+def ce_processed_forward_kl_loss_function(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    target_logits: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int = 8,
+    gamma: float = 4.0,
+    start_weights: torch.Tensor | None = None,
+    aux_weight: float = 0.25,
+    temperature: float = 0.6,
+    top_k: int = 20,
+    top_p: float = 0.95,
+    match_draft_temperature: bool = False,
+) -> torch.Tensor:
+    """Hard rollout CE plus a processed-teacher forward-KL auxiliary."""
+    if aux_weight < 0.0:
+        raise ValueError("aux_weight must be non-negative")
+
+    B, T, V = logits.shape  # noqa: N806
+    ce = torch.nn.functional.cross_entropy(
+        logits.view(B * T, V),
+        targets.view(B * T),
+        ignore_index=-100,
+        reduction="none",
+    ).view(B, T)
+
+    if aux_weight > 0.0:
+        if temperature <= 0.0:
+            raise ValueError("temperature must be positive")
+        if top_k <= 0:
+            raise ValueError("top_k must be positive for ce_processed_forward_kl")
+        if not 0.0 < top_p <= 1.0:
+            raise ValueError("top_p must be in (0, 1]")
+
+        draft_logits = logits.float()
+        teacher_logits = target_logits.float()
+        vocab_size = draft_logits.shape[-1]
+        top_k = min(int(top_k), vocab_size)
+
+        with torch.no_grad():
+            teacher_top_values, teacher_top_indices = torch.topk(
+                teacher_logits,
+                k=top_k,
+                dim=-1,
+            )
+            teacher_top_probs = torch.nn.functional.softmax(
+                teacher_top_values / temperature,
+                dim=-1,
+            )
+            if top_p < 1.0:
+                sorted_probs, sorted_order = torch.sort(
+                    teacher_top_probs,
+                    descending=True,
+                    dim=-1,
+                )
+                sorted_indices = torch.gather(
+                    teacher_top_indices,
+                    dim=-1,
+                    index=sorted_order,
+                )
+                cumulative_before = torch.cumsum(sorted_probs, dim=-1) - sorted_probs
+                keep = cumulative_before < top_p
+                keep[..., 0] = True
+                teacher_processed_probs = sorted_probs.masked_fill(~keep, 0.0)
+                teacher_processed_probs = teacher_processed_probs / (
+                    teacher_processed_probs.sum(dim=-1, keepdim=True) + 1e-8
+                )
+                teacher_processed_indices = sorted_indices
+            else:
+                teacher_processed_probs = teacher_top_probs
+                teacher_processed_indices = teacher_top_indices
+
+        draft_logit_scale = temperature if match_draft_temperature else 1.0
+        draft_log_probs = torch.nn.functional.log_softmax(
+            draft_logits / draft_logit_scale,
+            dim=-1,
+        )
+        draft_processed_log_probs = torch.gather(
+            draft_log_probs,
+            dim=-1,
+            index=teacher_processed_indices,
+        )
+        processed_loss = -(
+            teacher_processed_probs * draft_processed_log_probs
+        ).sum(dim=-1)
+        ce = ce + float(aux_weight) * processed_loss
+
+    w, m = _position_weights(
+        loss_mask,
+        block_size,
+        gamma,
+        logits.dtype,
+        start_weights=start_weights,
+    )
+    weighted_loss = ce * w * m
+
+    denom = (m * w).sum(dim=1) + 1e-5
+    return (weighted_loss.sum(dim=1) / denom).mean()
+
+
+def ce_processed_overlap_loss_function(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    target_logits: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int = 8,
+    gamma: float = 4.0,
+    start_weights: torch.Tensor | None = None,
+    aux_weight: float = 0.25,
+    temperature: float = 0.6,
+    top_k: int = 20,
+    top_p: float = 0.95,
+    match_draft_temperature: bool = False,
+) -> torch.Tensor:
+    """Hard rollout CE plus a processed teacher/draft overlap auxiliary."""
+    if aux_weight < 0.0:
+        raise ValueError("aux_weight must be non-negative")
+
+    B, T, V = logits.shape  # noqa: N806
+    ce = torch.nn.functional.cross_entropy(
+        logits.view(B * T, V),
+        targets.view(B * T),
+        ignore_index=-100,
+        reduction="none",
+    ).view(B, T)
+
+    if aux_weight > 0.0:
+        if temperature <= 0.0:
+            raise ValueError("temperature must be positive")
+        if top_k <= 0:
+            raise ValueError("top_k must be positive for ce_processed_overlap")
+        if not 0.0 < top_p <= 1.0:
+            raise ValueError("top_p must be in (0, 1]")
+
+        draft_logits = logits.float()
+        teacher_logits = target_logits.float()
+        vocab_size = draft_logits.shape[-1]
+        top_k = min(int(top_k), vocab_size)
+
+        with torch.no_grad():
+            teacher_top_values, teacher_top_indices = torch.topk(
+                teacher_logits,
+                k=top_k,
+                dim=-1,
+            )
+            teacher_top_probs = torch.nn.functional.softmax(
+                teacher_top_values / temperature,
+                dim=-1,
+            )
+            if top_p < 1.0:
+                sorted_probs, sorted_order = torch.sort(
+                    teacher_top_probs,
+                    descending=True,
+                    dim=-1,
+                )
+                sorted_indices = torch.gather(
+                    teacher_top_indices,
+                    dim=-1,
+                    index=sorted_order,
+                )
+                cumulative_before = torch.cumsum(sorted_probs, dim=-1) - sorted_probs
+                keep = cumulative_before < top_p
+                keep[..., 0] = True
+                teacher_processed_probs = sorted_probs.masked_fill(~keep, 0.0)
+                teacher_processed_probs = teacher_processed_probs / (
+                    teacher_processed_probs.sum(dim=-1, keepdim=True) + 1e-8
+                )
+                teacher_processed_indices = sorted_indices
+            else:
+                teacher_processed_probs = teacher_top_probs
+                teacher_processed_indices = teacher_top_indices
+
+        draft_logit_scale = temperature if match_draft_temperature else 1.0
+        draft_probs = torch.nn.functional.softmax(
+            draft_logits / draft_logit_scale,
+            dim=-1,
+        )
+        draft_processed_probs = torch.gather(
+            draft_probs,
+            dim=-1,
+            index=teacher_processed_indices,
+        )
+        overlap = torch.minimum(
+            teacher_processed_probs,
+            draft_processed_probs,
+        ).sum(dim=-1)
+        overlap_loss = -torch.log(overlap.clamp_min(1e-8))
+        ce = ce + float(aux_weight) * overlap_loss
+
+    w, m = _position_weights(
+        loss_mask,
+        block_size,
+        gamma,
+        logits.dtype,
+        start_weights=start_weights,
+    )
+    weighted_loss = ce * w * m
 
     denom = (m * w).sum(dim=1) + 1e-5
     return (weighted_loss.sum(dim=1) / denom).mean()
@@ -495,8 +1089,17 @@ def compute_metrics(
     prev_token_logits: torch.Tensor | None = None,
     anchor_target_ids: torch.Tensor | None = None,
     prev_token_valid: torch.Tensor | None = None,
+    anchor_positions: torch.Tensor | None = None,
+    anchor_valid: torch.Tensor | None = None,
+    initial_start_valid: torch.Tensor | None = None,
+    total_valid_starts: torch.Tensor | None = None,
     loss_type: str = LOSS_TYPE_CE,
     position_weight_gamma: float = 4.0,
+    fkl_aux_weight: float = 0.0,
+    fkl_aux_temperature: float = 1.0,
+    fkl_aux_top_k: int = 0,
+    fkl_aux_top_p: float = 1.0,
+    fkl_aux_match_draft_temperature: bool = False,
     start_weight_type: str = START_WEIGHT_NONE,
     start_weight_alpha: float = 0.5,
     start_weight_clip_min: float = 0.75,
@@ -518,6 +1121,7 @@ def compute_metrics(
     """
     start_weights = None
     prev_reject_stats = None
+    dp_start_stats = None
     if start_weight_type in (
         START_WEIGHT_DRAFT_REJECT,
         START_WEIGHT_MIXED_DRAFT_REJECT,
@@ -611,6 +1215,44 @@ def compute_metrics(
             ),
             "prev_reject_q_mean": (q_prev * stat_valid_float).sum() / stat_denom,
         }
+    elif start_weight_type in DP_START_WEIGHT_TYPES:
+        if anchor_positions is None or anchor_valid is None or initial_start_valid is None:
+            raise ValueError(
+                "anchor_positions, anchor_valid, and initial_start_valid are required for "
+                "dp_start weights"
+            )
+        raw_start_weights, dp_start_stats = compute_dp_start_weights(
+            logits,
+            targets,
+            loss_mask,
+            block_size,
+            anchor_positions,
+            anchor_valid,
+            initial_start_valid,
+            total_valid_starts=total_valid_starts,
+        )
+        if start_weight_type == START_WEIGHT_DP_START:
+            start_weights = _mean_normalize_start_weights(
+                raw_start_weights,
+                loss_mask,
+                block_size,
+            )
+        elif start_weight_type == START_WEIGHT_MIXED_DP_START:
+            start_weights = mix_with_unit_start_weights(
+                raw_start_weights,
+                loss_mask,
+                block_size,
+                start_weight_alpha,
+            )
+        elif start_weight_type == START_WEIGHT_MIXED_CLIPPED_DP_START:
+            start_weights = mix_with_clipped_unit_start_weights(
+                raw_start_weights,
+                loss_mask,
+                block_size,
+                start_weight_alpha,
+                start_weight_clip_min,
+                start_weight_clip_max,
+            )
     elif start_weight_type != START_WEIGHT_NONE:
         raise ValueError(f"Unknown DFlash start_weight_type: {start_weight_type}")
 
@@ -618,6 +1260,55 @@ def compute_metrics(
         loss = loss_function(
             logits,
             targets,
+            loss_mask,
+            block_size,
+            gamma=position_weight_gamma,
+            start_weights=start_weights,
+        )
+    elif loss_type == LOSS_TYPE_CE_PROCESSED_FORWARD_KL:
+        if target_logits is None:
+            raise ValueError(
+                "target_logits is required for ce_processed_forward_kl loss"
+            )
+        top_k = fkl_aux_top_k if fkl_aux_top_k > 0 else 20
+        loss = ce_processed_forward_kl_loss_function(
+            logits,
+            targets,
+            target_logits,
+            loss_mask,
+            block_size,
+            gamma=position_weight_gamma,
+            start_weights=start_weights,
+            aux_weight=fkl_aux_weight,
+            temperature=fkl_aux_temperature,
+            top_k=top_k,
+            top_p=fkl_aux_top_p,
+            match_draft_temperature=fkl_aux_match_draft_temperature,
+        )
+    elif loss_type == LOSS_TYPE_CE_PROCESSED_OVERLAP:
+        if target_logits is None:
+            raise ValueError("target_logits is required for ce_processed_overlap loss")
+        top_k = fkl_aux_top_k if fkl_aux_top_k > 0 else 20
+        loss = ce_processed_overlap_loss_function(
+            logits,
+            targets,
+            target_logits,
+            loss_mask,
+            block_size,
+            gamma=position_weight_gamma,
+            start_weights=start_weights,
+            aux_weight=fkl_aux_weight,
+            temperature=fkl_aux_temperature,
+            top_k=top_k,
+            top_p=fkl_aux_top_p,
+            match_draft_temperature=fkl_aux_match_draft_temperature,
+        )
+    elif loss_type == LOSS_TYPE_TEACHER_GREEDY_CE:
+        if target_logits is None:
+            raise ValueError("target_logits is required for teacher_greedy_ce loss")
+        loss = teacher_greedy_ce_loss_function(
+            logits,
+            target_logits,
             loss_mask,
             block_size,
             gamma=position_weight_gamma,
@@ -633,6 +1324,39 @@ def compute_metrics(
             block_size,
             gamma=position_weight_gamma,
             start_weights=start_weights,
+            aux_weight=fkl_aux_weight,
+            aux_temperature=fkl_aux_temperature,
+            aux_top_k=fkl_aux_top_k,
+        )
+    elif loss_type == LOSS_TYPE_PROCESSED_FORWARD_KL:
+        if target_logits is None:
+            raise ValueError("target_logits is required for processed_forward_kl loss")
+        top_k = fkl_aux_top_k if fkl_aux_top_k > 0 else 20
+        loss = processed_forward_kl_loss_function(
+            logits,
+            target_logits,
+            loss_mask,
+            block_size,
+            gamma=position_weight_gamma,
+            start_weights=start_weights,
+            temperature=fkl_aux_temperature,
+            top_k=top_k,
+            top_p=fkl_aux_top_p,
+            match_draft_temperature=fkl_aux_match_draft_temperature,
+        )
+    elif loss_type == LOSS_TYPE_TOPK_FORWARD_KL:
+        if target_logits is None:
+            raise ValueError("target_logits is required for topk_forward_kl loss")
+        top_k = fkl_aux_top_k if fkl_aux_top_k > 0 else 5
+        loss = topk_forward_kl_loss_function(
+            logits,
+            target_logits,
+            loss_mask,
+            block_size,
+            gamma=position_weight_gamma,
+            start_weights=start_weights,
+            temperature=fkl_aux_temperature,
+            top_k=top_k,
         )
     elif loss_type == LOSS_TYPE_TVD:
         if target_logits is None:
@@ -669,6 +1393,8 @@ def compute_metrics(
         )
     if prev_reject_stats is not None:
         metrics.update(prev_reject_stats)
+    if dp_start_stats is not None:
+        metrics.update(dp_start_stats)
 
     for pos in range(1, len(per_position_acc)):
         metrics[f"position {pos} acc"] = per_position_acc[pos]

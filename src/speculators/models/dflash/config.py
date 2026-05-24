@@ -71,9 +71,23 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
         description="Token ID used for masking",
     )
 
-    loss_type: Literal["ce", "forward_kl", "tvd"] = Field(
+    loss_type: Literal[
+        "ce",
+        "ce_processed_forward_kl",
+        "ce_processed_overlap",
+        "forward_kl",
+        "processed_forward_kl",
+        "teacher_greedy_ce",
+        "topk_forward_kl",
+        "tvd",
+    ] = Field(
         default="ce",
-        description="Training loss for DFlash: hard-label CE, soft forward KL, or TVD.",
+        description=(
+            "Training loss for DFlash: hard-label CE, soft forward KL, "
+            "CE plus processed-teacher forward KL, CE plus processed "
+            "teacher/draft overlap, processed-teacher forward KL, "
+            "teacher-greedy CE, top-k forward KL, or TVD."
+        ),
     )
 
     position_weight_gamma: float = Field(
@@ -81,6 +95,52 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
         description=(
             "Gamma for in-block exponential position loss decay. Values <= 0 "
             "disable the decay and use equal weights for speculative positions."
+        ),
+    )
+
+    fkl_aux_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Optional auxiliary weight for forward_kl loss. When >0, adds a "
+            "teacher-sharpened or teacher-top-k forward KL term; for "
+            "ce_processed_forward_kl, controls the processed-teacher auxiliary."
+        ),
+    )
+
+    fkl_aux_temperature: float = Field(
+        default=1.0,
+        gt=0.0,
+        description=(
+            "Teacher temperature for forward-KL style losses. Values below 1 "
+            "emphasize high-probability teacher tokens."
+        ),
+    )
+
+    fkl_aux_top_k: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "If >0, the auxiliary forward_kl term is computed on the teacher "
+            "top-k conditional distribution. If 0, it uses the full vocabulary."
+        ),
+    )
+
+    fkl_aux_top_p: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Top-p threshold for processed_forward_kl teacher truncation. "
+            "The default keeps all top-k mass."
+        ),
+    )
+
+    fkl_aux_match_draft_temperature: bool = Field(
+        default=False,
+        description=(
+            "If true, processed forward-KL losses compute auxiliary draft "
+            "log-probs from draft logits divided by fkl_aux_temperature."
         ),
     )
 
@@ -95,6 +155,9 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
         "prev_token_reject_reuse",
         "mixed_prev_token_reject_reuse",
         "mixed_clipped_prev_token_reject_reuse",
+        "dp_start",
+        "mixed_dp_start",
+        "mixed_clipped_dp_start",
     ] = Field(
         default="none",
         description=(
@@ -106,7 +169,9 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
             "'prev_token_reject' uses 1 - q_draft(y_t) from helper anchor t-1 "
             "as a start-visitation proxy, with mixed/clipped variants. The "
             "'*_reuse' variants reuse an already-sampled main anchor at t-1 "
-            "when present, falling back to unit block weight otherwise."
+            "when present, falling back to unit block weight otherwise. "
+            "'dp_start' uses all generated-token anchors and exact-match dynamic "
+            "programming to estimate block-start visitation probabilities."
         ),
     )
 

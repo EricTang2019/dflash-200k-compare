@@ -21,12 +21,13 @@
 
 set -euo pipefail
 
-REPO=${REPO:-/projects/bgqt/jtang11/codebase_exports/dflash_200k_friend_bundle/speculators_dflash_200k_compare}
-VENV=${VENV:-/u/jtang11/.venvs/vllm-dflash}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=${REPO:-$(cd "${SCRIPT_DIR}/../.." && pwd)}
+VENV=${VENV:-${HOME}/.venvs/vllm-dflash}
 MODEL=${MODEL:-Qwen/Qwen3-8B}
-DATA=${DATA:-/projects/bgqt/jtang11/outputs/dflash_data_qwen3_8b_rollout_ultrachat_200k_3072_len8192}
-HS=${HS:-/projects/bgqt/jtang11/outputs/hidden_states_qwen3_8b_rollout_ultrachat_200k_3072}
-OUT_ROOT=${OUT_ROOT:-/projects/bgqt/jtang11/outputs/dflash_200k_epoch_eval_${SLURM_JOB_ID}}
+DATA=${DATA:?Set DATA to the prepared 200k DFlash data directory}
+HS=${HS:-${REPO}/outputs/hidden_states_qwen3_8b_rollout_ultrachat_200k_3072}
+OUT_ROOT=${OUT_ROOT:-${REPO}/outputs/dflash_200k_epoch_eval_${SLURM_JOB_ID}}
 LOCAL_TMP=${LOCAL_TMP:-/tmp/${USER}_dflash_200k_epoch_eval_${SLURM_JOB_ID}}
 TARGET_LAYER_IDS=${TARGET_LAYER_IDS:-"2 18 33"}
 EPOCHS=${EPOCHS:-5}
@@ -34,6 +35,7 @@ LR=${LR:-3e-4}
 PORT=${PORT:-$((25000 + SLURM_JOB_ID % 20000))}
 WANDB_PROJECT=${WANDB_PROJECT:-dflash-200k-compare}
 WANDB_GROUP=${WANDB_GROUP:-dflash_200k_epoch_eval_${SLURM_JOB_ID}}
+WANDB_MODE_SETTING=${WANDB_MODE_SETTING:-online}
 EVAL_NUM_PROMPTS=${EVAL_NUM_PROMPTS:-80}
 EVAL_CONCURRENCY=${EVAL_CONCURRENCY:-8}
 EVAL_MAX_TOKENS=${EVAL_MAX_TOKENS:-512}
@@ -58,10 +60,10 @@ export TMP="$TMPDIR"
 export TORCHINDUCTOR_CACHE_DIR="${LOCAL_TMP}/torchinductor"
 export TRITON_CACHE_DIR="${LOCAL_TMP}/triton"
 export PYTHONPYCACHEPREFIX="${LOCAL_TMP}/pycache"
-export HF_HOME=${HF_HOME:-/projects/bgqt/jtang11/tmp/hf-home-vllm-dflash}
+export HF_HOME=${HF_HOME:-${HOME}/.cache/huggingface}
 export HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME}/hub}
 export XDG_CACHE_HOME=${XDG_CACHE_HOME:-${LOCAL_TMP}/xdg-cache}
-export DG_JIT_CACHE_DIR=${DG_JIT_CACHE_DIR:-/projects/bgqt/jtang11/tmp/deep_gemm_jit_cache}
+export DG_JIT_CACHE_DIR=${DG_JIT_CACHE_DIR:-${LOCAL_TMP}/deep_gemm_jit_cache}
 export TORCHINDUCTOR_COMPILE_THREADS=${TORCHINDUCTOR_COMPILE_THREADS:-4}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 mkdir -p "$TMPDIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" \
@@ -72,6 +74,7 @@ echo "START=$(date -Is) HOST=$(hostname) JOB=${SLURM_JOB_ID} OUT_ROOT=${OUT_ROOT
 echo "DATA=${DATA}"
 echo "HS=${HS}"
 echo "WANDB_PROJECT=${WANDB_PROJECT} WANDB_GROUP=${WANDB_GROUP}"
+echo "WANDB_MODE=${WANDB_MODE_SETTING}"
 
 scheduler_args=()
 if [[ -n "$SCHEDULER_TOTAL_STEPS" ]]; then
@@ -178,6 +181,10 @@ train_one_epoch() {
         --logger wandb \
         --log-dir "${arm_dir}/logs" \
         --run-name "dflash_200k_${arm}" \
+        --wandb-project "$WANDB_PROJECT" \
+        --wandb-group "$WANDB_GROUP" \
+        --wandb-tags qwen3 dflash 200k seq8192 uniform-anchors "$arm" \
+        --wandb-mode "$WANDB_MODE_SETTING" \
         --total-seq-len 8192 \
         --speculator-type dflash \
         --block-size 8 \

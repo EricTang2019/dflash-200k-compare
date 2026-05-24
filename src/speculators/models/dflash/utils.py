@@ -61,7 +61,105 @@ def select_anchors(
     scores = scores.masked_fill(~valid_mask_1d, -1.0)
     top_values, anchors = torch.topk(scores, k=num_anchors)
     anchor_valid = top_values >= 0
-    anchors = torch.where(anchor_valid, anchors, torch.zeros_like(anchors))
+    # Invalid padded anchors still flow through attention construction before
+    # their loss is zeroed out. Point them at a real selected anchor when
+    # possible so padding placeholders never index a padding-only document.
+    safe_anchor = torch.where(
+        anchor_valid.any(),
+        anchors[torch.argmax(anchor_valid.to(torch.long))],
+        torch.zeros((), device=device, dtype=torch.long),
+    )
+    anchors = torch.where(anchor_valid, anchors, safe_anchor.expand_as(anchors))
 
     return anchors, anchor_valid
     # shape: [num_anchors], [num_anchors]
+
+
+def select_all_anchors(
+    loss_mask: torch.Tensor,
+    num_anchors: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Select generated-token anchors in sequence order and pad to fixed shape.
+
+    Returns:
+        tuple: (anchors, anchor_valid, raw_anchor_positions, total_valid_starts)
+            - anchors: Anchor indices for the forward pass. Invalid entries
+              alias a real valid anchor when possible so padding placeholders
+              never reach attention mask construction.
+            - anchor_valid: Boolean mask for generated-token anchors.
+            - raw_anchor_positions: Absolute positions for DP. Invalid padded
+              entries are moved past the sequence so they cannot affect the
+              sorted transition graph.
+            - total_valid_starts: Number of possible generated-token starts
+              before the fixed num_anchors cap.
+    """
+    if loss_mask.ndim != 2:  # noqa: PLR2004
+        raise ValueError(f"Expected [B, T], got {loss_mask.shape}")
+
+    if block_size <= 0:
+        raise ValueError(f"Expected block size > 0, got {block_size}")
+    if num_anchors <= 0:
+        raise ValueError(f"Expected num_anchors > 0, got {num_anchors}")
+
+    valid_mask = loss_mask.bool().clone()
+    valid_mask[:, -block_size:] = False
+
+    valid_mask_1d = valid_mask.squeeze(0)
+    max_anchor_pos = valid_mask_1d.shape[0] - block_size
+    candidate_positions = torch.arange(
+        max_anchor_pos,
+        device=loss_mask.device,
+        dtype=torch.long,
+    )
+    candidate_valid = valid_mask_1d[:max_anchor_pos]
+    total_valid_starts = candidate_valid.to(torch.float32).sum()
+
+    topk_count = min(num_anchors, max_anchor_pos)
+    scores = torch.where(
+        candidate_valid,
+        -candidate_positions.to(torch.float32),
+        torch.full_like(candidate_positions, float("-inf"), dtype=torch.float32),
+    )
+    top_values, selected_positions = torch.topk(
+        scores,
+        k=topk_count,
+        sorted=True,
+    )
+    anchor_valid = torch.isfinite(top_values)
+
+    if topk_count < num_anchors:
+        pad_count = num_anchors - topk_count
+        selected_positions = torch.cat(
+            [
+                selected_positions,
+                torch.zeros(pad_count, device=loss_mask.device, dtype=torch.long),
+            ]
+        )
+        anchor_valid = torch.cat(
+            [
+                anchor_valid,
+                torch.zeros(pad_count, device=loss_mask.device, dtype=torch.bool),
+            ]
+        )
+
+    # Invalid padded anchors still participate in forward tensor construction;
+    # make them alias a real anchor when one exists, then mask their loss later.
+    safe_anchor = torch.where(
+        anchor_valid.any(),
+        selected_positions[torch.argmax(anchor_valid.to(torch.long))],
+        torch.zeros((), device=loss_mask.device, dtype=torch.long),
+    )
+    anchors = torch.where(
+        anchor_valid,
+        selected_positions,
+        safe_anchor.expand_as(selected_positions),
+    )
+    invalid_sentinel = torch.full_like(selected_positions, valid_mask_1d.shape[0])
+    raw_anchor_positions = torch.where(
+        anchor_valid,
+        selected_positions,
+        invalid_sentinel,
+    )
+
+    return anchors, anchor_valid, raw_anchor_positions, total_valid_starts

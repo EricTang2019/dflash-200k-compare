@@ -14,8 +14,14 @@ from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
 from speculators.models.dflash.metrics import (
+    DP_START_WEIGHT_TYPES,
     HELPER_PREV_TOKEN_START_WEIGHT_TYPES,
+    LOSS_TYPE_CE_PROCESSED_FORWARD_KL,
+    LOSS_TYPE_CE_PROCESSED_OVERLAP,
     LOSS_TYPE_FORWARD_KL,
+    LOSS_TYPE_PROCESSED_FORWARD_KL,
+    LOSS_TYPE_TEACHER_GREEDY_CE,
+    LOSS_TYPE_TOPK_FORWARD_KL,
     LOSS_TYPE_TVD,
     REUSE_PREV_TOKEN_START_WEIGHT_TYPES,
     START_WEIGHT_DRAFT_REJECT,
@@ -26,6 +32,7 @@ from speculators.models.dflash.metrics import (
 from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
+    select_all_anchors,
     select_anchors,
 )
 from speculators.models.utils import resolve_target_layer_ids
@@ -173,6 +180,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             mask_token_id=kwargs.get("mask_token_id"),
             loss_type=kwargs.get("loss_type", "ce"),
             position_weight_gamma=kwargs.get("position_weight_gamma", 4.0),
+            fkl_aux_weight=kwargs.get("fkl_aux_weight", 0.0),
+            fkl_aux_temperature=kwargs.get("fkl_aux_temperature", 1.0),
+            fkl_aux_top_k=kwargs.get("fkl_aux_top_k", 0),
+            fkl_aux_top_p=kwargs.get("fkl_aux_top_p", 1.0),
+            fkl_aux_match_draft_temperature=kwargs.get(
+                "fkl_aux_match_draft_temperature",
+                False,
+            ),
             start_weight_type=kwargs.get("start_weight_type", "none"),
             start_weight_alpha=kwargs.get("start_weight_alpha", 0.5),
             start_weight_clip_min=kwargs.get("start_weight_clip_min", 0.75),
@@ -457,6 +472,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         device = hidden_states.device
         total_seq_len = hidden_states.shape[1]
         num_anchors = self.config.max_anchors
+        fkl_aux_temperature = kwargs.pop(
+            "fkl_aux_temperature",
+            self.config.fkl_aux_temperature,
+        )
 
         if lengths is None:
             lengths = torch.tensor([total_seq_len], dtype=torch.long, device=device)
@@ -465,9 +484,28 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 total_seq_len, dtype=torch.long, device=device
             ).unsqueeze(0)
 
-        anchor_positions, anchor_valid = select_anchors(
-            loss_mask, num_anchors, self.block_size
-        )
+        use_dp_start_weight = self.config.start_weight_type in DP_START_WEIGHT_TYPES
+        if use_dp_start_weight:
+            (
+                anchor_positions,
+                anchor_valid,
+                dp_raw_anchor_positions,
+                dp_total_valid_starts,
+            ) = select_all_anchors(loss_mask, num_anchors, self.block_size)
+            prev_loss_mask = loss_mask.bool().squeeze(0)
+            prev_positions = (dp_raw_anchor_positions - 1).clamp(
+                min=0,
+                max=total_seq_len - 1,
+            )
+            prev_is_loss = prev_loss_mask[prev_positions] & (dp_raw_anchor_positions > 0)
+            dp_initial_start_valid = anchor_valid & ~prev_is_loss
+        else:
+            anchor_positions, anchor_valid = select_anchors(
+                loss_mask, num_anchors, self.block_size
+            )
+            dp_raw_anchor_positions = None
+            dp_initial_start_valid = None
+            dp_total_valid_starts = None
         # shape: [num_anchors], [num_anchors]
         main_anchor_positions = anchor_positions
         main_anchor_valid = anchor_valid
@@ -643,7 +681,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         target_logits = None
         start_target_logits = None
         needs_soft_loss = self.config.loss_type in (
+            LOSS_TYPE_CE_PROCESSED_FORWARD_KL,
+            LOSS_TYPE_CE_PROCESSED_OVERLAP,
             LOSS_TYPE_FORWARD_KL,
+            LOSS_TYPE_PROCESSED_FORWARD_KL,
+            LOSS_TYPE_TEACHER_GREEDY_CE,
+            LOSS_TYPE_TOPK_FORWARD_KL,
             LOSS_TYPE_TVD,
         )
         needs_start_weight = self.config.start_weight_type in (
@@ -695,8 +738,21 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             prev_token_logits=prev_token_logits,
             anchor_target_ids=anchor_target_ids,
             prev_token_valid=prev_token_valid,
+            anchor_positions=(
+                dp_raw_anchor_positions if dp_raw_anchor_positions is not None else None
+            ),
+            anchor_valid=main_anchor_valid if use_dp_start_weight else None,
+            initial_start_valid=dp_initial_start_valid if use_dp_start_weight else None,
+            total_valid_starts=dp_total_valid_starts,
             loss_type=self.config.loss_type,
             position_weight_gamma=self.config.position_weight_gamma,
+            fkl_aux_weight=self.config.fkl_aux_weight,
+            fkl_aux_temperature=fkl_aux_temperature,
+            fkl_aux_top_k=self.config.fkl_aux_top_k,
+            fkl_aux_top_p=self.config.fkl_aux_top_p,
+            fkl_aux_match_draft_temperature=(
+                self.config.fkl_aux_match_draft_temperature
+            ),
             start_weight_type=self.config.start_weight_type,
             start_weight_alpha=self.config.start_weight_alpha,
             start_weight_clip_min=self.config.start_weight_clip_min,

@@ -500,7 +500,17 @@ def setup_root_logger(level="INFO"):
     logging.getLogger("httpx").propagate = False
 
 
-def setup_metric_logger(loggers, run_name, output_dir):
+def setup_metric_logger(
+    loggers,
+    run_name,
+    output_dir,
+    wandb_project: str | None = None,
+    wandb_entity: str | None = None,
+    wandb_group: str | None = None,
+    wandb_tags: list[str] | None = None,
+    wandb_mode: str | None = None,
+    wandb_config: Mapping[str, Any] | None = None,
+):
     """Configure the metric logging system with specified backends.
 
     This function sets up a comprehensive logging configuration that supports
@@ -513,6 +523,12 @@ def setup_metric_logger(loggers, run_name, output_dir):
         run_name: Name for the current training run. Can include placeholders like
                  {time}, {rank}, {utc_time}, {local_rank}.
         output_dir: Directory where log files will be stored
+        wandb_project: Optional Weights & Biases project name.
+        wandb_entity: Optional Weights & Biases entity/team.
+        wandb_group: Optional Weights & Biases group for related runs.
+        wandb_tags: Optional Weights & Biases tags.
+        wandb_mode: Optional Weights & Biases mode, e.g. "online" or "offline".
+        wandb_config: Optional flat/nested run config stored at run creation.
 
     Example:
         ```python
@@ -537,6 +553,25 @@ def setup_metric_logger(loggers, run_name, output_dir):
         loggers = loggers.split(",")
     loggers = [logger.strip() for logger in loggers]
 
+    wandb_handler: dict[str, Any] = {
+        "()": WandbHandler,
+        "log_dir": output_dir,
+        "run_name": run_name,
+        "filters": ["is_mapping", "is_rank0"],
+    }
+    if wandb_project:
+        wandb_handler["project"] = wandb_project
+    if wandb_entity:
+        wandb_handler["entity"] = wandb_entity
+    if wandb_group:
+        wandb_handler["group"] = wandb_group
+    if wandb_tags:
+        wandb_handler["tags"] = wandb_tags
+    if wandb_mode:
+        wandb_handler["mode"] = wandb_mode
+    if wandb_config:
+        wandb_handler["config"] = dict(wandb_config)
+
     logging_config = {
         "version": 1,
         "disable_existing_loggers": False,
@@ -555,12 +590,7 @@ def setup_metric_logger(loggers, run_name, output_dir):
                 "run_name": run_name,
                 "filters": ["is_mapping", "is_rank0"],
             },
-            "wandb": {
-                "()": WandbHandler,
-                "log_dir": output_dir,
-                "run_name": run_name,
-                "filters": ["is_mapping", "is_rank0"],
-            },
+            "wandb": wandb_handler,
             "trackio": {
                 "()": TrackioHandler,
                 "log_dir": output_dir,
